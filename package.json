@@ -61,10 +61,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Algoshred/vibe-plugin-ai-aider.git"
+    "url": "git+https://github.com/BurdenOff/vibe-plugin-ai-aider.git"
   },
   "bugs": {
-    "url": "https://github.com/Algoshred/vibe-plugin-ai-aider/issues"
+    "url": "https://github.com/BurdenOff/vibe-plugin-ai-aider/issues"
   },
   "publishConfig": {
     "access": "public",
