@@ -6,11 +6,22 @@
 #   2. Base-branch checkout only (never PR head ref) with persist-credentials: false.
 #   3. Every action pinned to a full 40-character commit SHA.
 #   4. Zero repository/org secrets (only GITHUB_TOKEN).
+#
+# The draw runs in this file instead of uesteibar/reviewer-lottery (BOFF-32810).
+# That action looked the pull request up by branch name in the first page of 30
+# open pull requests, so it failed with "PR matching ref not found" whenever a
+# repository had more than 30 open pull requests. The event already carries the
+# pull request number, author and draft flag, so no lookup is needed. The rules
+# match the action: per group, draw `reviewers` people (or `internal_reviewers`
+# when the author belongs to the group), never the author and never someone a
+# previous group already drew; drafts get no reviewers.
 name: Reviewer Lottery
 
 on:
   pull_request_target:
     types: [opened, ready_for_review, reopened]
+
+permissions: {}
 
 jobs:
   assign-reviewers:
@@ -26,6 +37,59 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: uesteibar/reviewer-lottery@a350fd5b906543184e10e9ab84df9329a7246e76 # v4
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Draw and request reviewers
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          LOTTERY_CONFIG: .github/reviewer-lottery.yml
+        run: |
+          set -euo pipefail
+          if [ "${PR_DRAFT}" = "true" ]; then
+            echo "Draft pull request: no reviewers drawn."
+            exit 0
+          fi
+          if [ ! -f "${LOTTERY_CONFIG}" ]; then
+            echo "::notice::${LOTTERY_CONFIG} is missing on the base branch: no reviewers drawn."
+            exit 0
+          fi
+          # mikefarah yq ships on GitHub-hosted Ubuntu images and in the ARC runner
+          # image; PyYAML is the fallback.
+          if command -v yq > /dev/null && yq --version 2>&1 | grep -q mikefarah; then
+            groups="$(yq -o=json '.groups // []' "${LOTTERY_CONFIG}")"
+          else
+            groups="$(python3 -c 'import json, sys, yaml; print(json.dumps((yaml.safe_load(open(sys.argv[1])) or {}).get("groups") or []))' "${LOTTERY_CONFIG}")"
+          fi
+          selected='[]'
+          for i in $(seq 0 $(( $(jq 'length' <<<"${groups}") - 1 ))); do
+            group="$(jq -c --argjson i "${i}" '.[$i]' <<<"${groups}")"
+            # internal_reviewers applies when the author is in the group and it is set and non-zero.
+            want="$(jq -r --arg author "${PR_AUTHOR}" '
+              (.usernames // []) as $u
+              | if ($u | any(. == $author)) and ((.internal_reviewers // 0) > 0)
+                then .internal_reviewers else (.reviewers // 0) end' <<<"${group}")"
+            [ "${want}" -gt 0 ] || continue
+            mapfile -t candidates < <(jq -r --arg author "${PR_AUTHOR}" --argjson taken "${selected}" '
+              (.usernames // [])[] | select(. as $n | $n != $author and ($taken | any(. == $n) | not))' <<<"${group}")
+            if [ "${#candidates[@]}" -lt "${want}" ]; then
+              echo "::warning::Group '$(jq -r '.name // "unnamed"' <<<"${group}")' wants ${want} reviewer(s) but has ${#candidates[@]} eligible; requesting all of them."
+              want="${#candidates[@]}"
+            fi
+            [ "${want}" -gt 0 ] || continue
+            picks="$(printf '%s\n' "${candidates[@]}" | shuf -n "${want}" | jq -R . | jq -sc .)"
+            selected="$(jq -c --argjson p "${picks}" '. + $p' <<<"${selected}")"
+          done
+          if [ "$(jq 'length' <<<"${selected}")" -eq 0 ]; then
+            echo "No reviewers to request."
+            exit 0
+          fi
+          echo "Requesting reviewers: $(jq -r 'join(", ")' <<<"${selected}")"
+          jq -n --argjson r "${selected}" '{reviewers: $r}' | curl -sS --fail-with-body --max-time 30 --retry 3 --retry-all-errors \
+            -X POST \
+            -H @<(printf 'Authorization: Bearer %s' "${GITHUB_TOKEN}") \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL:-https://api.github.com}/repos/${REPOSITORY}/pulls/${PR_NUMBER}/requested_reviewers" \
+            --data-binary @- > /dev/null
