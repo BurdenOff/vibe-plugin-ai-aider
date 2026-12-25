@@ -6,7 +6,24 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
+import {
+  installBinary,
+  type BinaryDownload,
+  type ToolPlatform,
+} from "@vibecontrols/plugin-sdk/install";
+import {
+  cliFailureMessage,
+  cliVersion,
+  hostEnv,
+  prereqInstallResult,
+  resolveCli,
+  runCliPrompt,
+  type CliErrorHint,
+  type InstallOutcome,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -171,38 +188,20 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load: a CLI installed by
+ * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
+ * agent's PATH) is found without a restart (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY = "Aider";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["cli"];
-// pip install args (without the interpreter). The Python executable is
-// resolved dynamically at install time so Windows ("python") works as well as
-// POSIX ("python3").
-const CLI_INSTALL_ARGS = ["-m", "pip", "install", "--user", "aider-chat"];
+// aider is a Python tool, installed through pipx or uv (see installCli).
 const CLI_INSTALL_KIND = "pip" as const;
-
-/**
- * Resolve the Python interpreter for the pip install spawn. Prefers `python3`
- * (canonical on POSIX) and falls back to `python` (canonical on Windows).
- * Returns null when neither is on PATH.
- */
-function resolvePythonBin(): string | null {
-  if (typeof Bun === "undefined" || typeof Bun.which !== "function")
-    return null;
-  // Pass the live PATH — Bun.which snapshots PATH at process start and would
-  // otherwise miss a python installed/added to PATH mid-run.
-  const opts = { PATH: process.env.PATH };
-  return Bun.which("python3", opts) ?? Bun.which("python", opts);
-}
 
 interface ManagedSession {
   id: string;
@@ -312,20 +311,37 @@ class ProviderImpl implements AIAgentProvider {
     this.logIngester?.append({ sessionId, type: "input", content: prompt });
 
     try {
+      if (!aiderCredentialSource(session.config))
+        throw new Error(
+          `${DISPLAY} has no model to use. Next step: ${NO_MODEL_STEP}`,
+        );
       const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const proc = Bun.spawn([CLI_BIN, ...args], {
-        stdout: "pipe",
-        stderr: "pipe",
+      const result = await runCliPrompt([cliBin(), ...args], {
         cwd: session.config.workingDirectory || process.cwd(),
-        timeout: 300_000,
+        timeoutMs: PROMPT_TIMEOUT_MS,
+        // aider offers to open sign-in and help pages in a browser and
+        // answers its own question with "yes" when nobody is there; a no-op
+        // BROWSER keeps an agent run from opening windows on the desktop.
+        env: { ...process.env, BROWSER: "true" },
       });
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
-      const exitCode = await proc.exited;
+      const { stdout, stderr, exitCode } = result;
       const durationMs = Date.now() - startTime;
 
-      if (exitCode !== 0 && !stdout)
-        throw new Error(`${DISPLAY} exited with code ${exitCode}: ${stderr}`);
+      // A non-zero exit is an error even when the CLI printed something:
+      // sign-in and setup failures used to come back as the model's answer.
+      if (
+        exitCode !== 0 ||
+        result.timedOut ||
+        aiderOutputFailed(`${stdout}\n${stderr}`)
+      )
+        throw new Error(
+          cliFailureMessage(
+            DISPLAY,
+            result,
+            CLI_ERROR_HINTS,
+            PROMPT_TIMEOUT_MS,
+          ),
+        );
       const content = stdout.trim() || stderr.trim();
       const inputTokens = Math.ceil(fullPrompt.length / 4);
       const outputTokens = Math.ceil(content.length / 4);
@@ -421,7 +437,7 @@ class ProviderImpl implements AIAgentProvider {
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
     try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
+      const proc = Bun.spawnSync([cliBin(), "--version"], {
         timeout: 5000,
         stdout: "pipe",
         stderr: "ignore",
@@ -463,6 +479,9 @@ class ProviderImpl implements AIAgentProvider {
   getPrereqApiPrefix(): string {
     return API_PREFIX;
   }
+  async getReadiness() {
+    return providerReadiness();
+  }
   getMode(): ProviderMode {
     return "cli";
   }
@@ -492,92 +511,314 @@ export function permissionFlags(mode: PermissionMode | undefined): string[] {
   }
 }
 
-function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
-  return ["--message", prompt, ...permissionFlags(config.permissionMode)];
+/** Flags that keep a one-shot run headless (no update check, no TTY UI). */
+const HEADLESS_FLAGS = [
+  "--no-check-update",
+  "--no-show-model-warnings",
+  "--no-pretty",
+  "--no-fancy-input",
+  // Per run only: --analytics-disable would switch analytics off for good
+  // in the user's aider settings.
+  "--no-analytics",
+];
+
+/**
+ * aider exits 0 even when the model call fails (for example
+ * "litellm.AuthenticationError"), so its output is checked as well.
+ */
+export function aiderOutputFailed(output: string): boolean {
+  return /litellm\.\w*(Error|Exception)|AuthenticationError|RateLimitError|NotFoundError: .*model/i.test(
+    output,
+  );
 }
 
-// ── Plugin Export ────────────────────────────────────────────────────────
+export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+  return [
+    "--message",
+    prompt,
+    ...HEADLESS_FLAGS,
+    ...(config.model ? ["--model", config.model] : []),
+    ...permissionFlags(config.permissionMode),
+  ];
+}
 
-function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
+/** API key variables aider reads for its model providers. */
+const AIDER_KEY_VARS = [
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "GEMINI_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "GROQ_API_KEY",
+  "MISTRAL_API_KEY",
+  "XAI_API_KEY",
+  "COHERE_API_KEY",
+  "AZURE_API_KEY",
+  "AIDER_MODEL",
+  "AIDER_OPENAI_API_KEY",
+  "AIDER_ANTHROPIC_API_KEY",
+];
+
+/**
+ * Where aider will find a model to use, or null. Without one aider starts a
+ * browser sign-in to OpenRouter and waits for it, which hung prompts past
+ * 90 s (BOFF-33913); the provider fails at once instead.
+ */
+export function aiderCredentialSource(
+  config: AISessionConfig,
+  host: VendorCliEnv = hostEnv(),
+  cwd: string = config.workingDirectory || process.cwd(),
+): string | null {
+  if (config.model) return `model ${config.model}`;
+  const key = AIDER_KEY_VARS.find((name) => Boolean(host.env[name]));
+  if (key) return key;
+  for (const dir of [cwd, host.home]) {
+    for (const file of [".aider.conf.yml", ".env"]) {
+      if (host.exists(join(dir, file))) return join(dir, file);
+    }
   }
   return null;
 }
 
-function createPrereqsRoutes() {
+const NO_MODEL_STEP =
+  "Give the agent a model API key (for example ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY), choose a model in the session, or add .aider.conf.yml or .env to the project. Without one aider opens a browser sign-in to OpenRouter and waits.";
+
+/** Longest a one-shot prompt may run before it is stopped. */
+const PROMPT_TIMEOUT_MS = 300_000;
+
+/** Known failure causes and what the user should do (BOFF-33913). */
+const CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match: /api key|authenticat|unauthori[sz]ed|\b401\b/i,
+    nextStep:
+      "Check the API key for the model aider uses (set it for the agent or in .aider.conf.yml).",
+  },
+  {
+    match: /not a git repo|git repo/i,
+    nextStep:
+      "Run aider in a git repository: set the session's working directory to one, or run `git init` there.",
+  },
+  {
+    match: /could not be started|not found in \$PATH|ENOENT/i,
+    nextStep: `Install it with \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites).`,
+  },
+];
+
+/** How to install the CLI by hand. */
+const INSTALL_HINT =
+  "pipx install aider-chat   (or: uv tool install --python 3.12 aider-chat)";
+
+// ── Plugin Export ────────────────────────────────────────────────────────
+
+/**
+ * `aider --version` loads the whole Python app and takes 5 s or more, so a
+ * found version is kept for five minutes (per binary path) and the check
+ * gets a longer timeout.
+ */
+const VERSION_TIMEOUT_MS = 45_000;
+const VERSION_TTL_MS = 5 * 60_000;
+const versionCache = new Map<string, { version: string; at: number }>();
+
+export function aiderVersion(host: VendorCliEnv = hostEnv()): string | null {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) return null;
+  const hit = versionCache.get(bin);
+  if (hit && Date.now() - hit.at < VERSION_TTL_MS) return hit.version;
+  const version =
+    cliVersion(CLI_COMMAND, host, ["--version"], VERSION_TIMEOUT_MS)
+      ?.replace(/^aider\s+/i, "")
+      .trim() || null;
+  if (version) versionCache.set(bin, { version, at: Date.now() });
+  else versionCache.delete(bin);
+  return version;
+}
+
+function getCliVersion(): string | null {
+  return aiderVersion();
+}
+
+/**
+ * Install/readiness state for the provider picker and `vibe ai list`
+ * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
+ * the next step when a prompt is sent.
+ */
+export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+  installed: boolean;
+  ready: boolean;
+  version?: string;
+  message: string;
+  nextStep?: string;
+} {
+  const bin = resolveCli(CLI_COMMAND, host);
+  if (!bin) {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY} CLI (${CLI_COMMAND}) not found on PATH or in ~/.bun/bin.`,
+      nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  const version = aiderVersion(host);
+  if (!version) {
+    return {
+      installed: true,
+      ready: false,
+      message: `${DISPLAY} is installed at ${bin} but \`${CLI_COMMAND} --version\` failed.`,
+      nextStep:
+        "Reinstall it with `vibe ai install aider` (it installs aider through pipx or uv with its own Python).",
+    };
+  }
+  if (
+    !aiderCredentialSource(
+      { name: "readiness", agentType: PROVIDER_NAME },
+      host,
+    )
+  ) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY} ${version} is installed but has no model API key.`,
+      nextStep: NO_MODEL_STEP,
+    };
+  }
+  return {
+    installed: true,
+    ready: true,
+    version,
+    message: `${DISPLAY} ${version}`,
+  };
+}
+
+const UV_RELEASE = "https://github.com/astral-sh/uv/releases/latest/download";
+
+/** uv release archives; uv brings its own Python, so no system Python is needed. */
+export const UV_DOWNLOADS: Partial<Record<ToolPlatform, BinaryDownload>> = {
+  "linux-x64": {
+    url: `${UV_RELEASE}/uv-x86_64-unknown-linux-gnu.tar.gz`,
+    binaryWithinArchive: "uv-x86_64-unknown-linux-gnu/uv",
+  },
+  "linux-arm64": {
+    url: `${UV_RELEASE}/uv-aarch64-unknown-linux-gnu.tar.gz`,
+    binaryWithinArchive: "uv-aarch64-unknown-linux-gnu/uv",
+  },
+  "darwin-x64": {
+    url: `${UV_RELEASE}/uv-x86_64-apple-darwin.tar.gz`,
+    binaryWithinArchive: "uv-x86_64-apple-darwin/uv",
+  },
+  "darwin-arm64": {
+    url: `${UV_RELEASE}/uv-aarch64-apple-darwin.tar.gz`,
+    binaryWithinArchive: "uv-aarch64-apple-darwin/uv",
+  },
+  "win32-x64": {
+    url: `${UV_RELEASE}/uv-x86_64-pc-windows-msvc.zip`,
+    binaryWithinArchive: "uv.exe",
+  },
+  "win32-arm64": {
+    url: `${UV_RELEASE}/uv-aarch64-pc-windows-msvc.zip`,
+    binaryWithinArchive: "uv.exe",
+  },
+};
+
+function lastLines(text: string): string {
+  return text.trim().split("\n").slice(-4).join("\n").trim();
+}
+
+/**
+ * Install aider without system pip (Ubuntu 24.04's python3 has no pip, and
+ * Windows may only have the Store alias): pipx when present, else uv (found
+ * on PATH or downloaded into the plugin SDK tools cache), which installs its
+ * own Python 3.12 (BOFF-33913).
+ */
+export async function installCli(
+  host: VendorCliEnv = hostEnv(),
+  fetchUv: () => Promise<string> = () =>
+    installBinary({ name: "uv", downloads: UV_DOWNLOADS }),
+): Promise<InstallOutcome> {
+  const failures: string[] = [];
+  const pipx = resolveCli("pipx", host);
+  if (pipx) {
+    const res = host.run([pipx, "install", "aider-chat"], {
+      timeoutMs: 600_000,
+    });
+    if (res.exitCode === 0)
+      return {
+        ok: true,
+        message: "pipx install aider-chat",
+        manual: INSTALL_HINT,
+      };
+    failures.push(
+      `pipx: ${lastLines(res.stderr || res.stdout) || `exit ${res.exitCode}`}`,
+    );
+  }
+  let uv = resolveCli("uv", host);
+  if (!uv) {
+    try {
+      uv = await fetchUv();
+    } catch (err) {
+      failures.push(
+        `uv download: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  if (uv) {
+    const res = host.run(
+      [uv, "tool", "install", "--python", "3.12", "aider-chat"],
+      {
+        timeoutMs: 600_000,
+      },
+    );
+    if (res.exitCode === 0)
+      return {
+        ok: true,
+        message: "uv tool install aider-chat",
+        manual: INSTALL_HINT,
+      };
+    failures.push(
+      `uv: ${lastLines(res.stderr || res.stdout) || `exit ${res.exitCode}`}`,
+    );
+  }
+  return {
+    ok: false,
+    message: `Installing aider failed. ${failures.join(" | ")}`,
+    manual: INSTALL_HINT,
+  };
+}
+
+export function createPrereqsRoutes(
+  install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
+  version: () => string | null = getCliVersion,
+) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", () => {
-      const version = getCliVersion();
+      const found = version();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: Boolean(found),
+        missing: found
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: CLI_INSTALL_KIND,
                 requiresSudo: false,
-                description: `${DISPLAY} CLI for CLI mode`,
+                description: `${DISPLAY} CLI. By hand: ${INSTALL_HINT}`,
               },
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion())
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      const py = resolvePythonBin();
-      if (!py)
-        return {
+    .post("/install", async () => {
+      if (version())
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = await install();
+      if (outcome.ok && !version()) {
+        return prereqInstallResult(CLI_COMMAND, {
           ok: false,
-          installed: [],
-          pendingSudo: [],
-          errors: [
-            {
-              name: CLI_COMMAND,
-              message:
-                "Python not found on PATH. Install Python 3, then run manually: " +
-                `python3 ${CLI_INSTALL_ARGS.join(" ")}`,
-            },
-          ],
-        };
-      const proc = Bun.spawnSync([py, ...CLI_INSTALL_ARGS], {
-        timeout: 120_000,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [
-          {
-            name: CLI_COMMAND,
-            message:
-              proc.stderr.toString().trim() ||
-              `Run manually: ${py} ${CLI_INSTALL_ARGS.join(" ")}`,
-          },
-        ],
-      };
+          message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,
+          manual:
+            "add the folder it was installed to (for Bun: ~/.bun/bin) to PATH, then restart the agent with `vibe restart`",
+        });
+      }
+      return prereqInstallResult(CLI_COMMAND, outcome);
     });
 }
 
