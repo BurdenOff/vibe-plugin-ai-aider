@@ -1,0 +1,225 @@
+# ai-review-standard: v9 (BOFF-33229)
+# Claude Code Review runs in this file of its own. claude-code-action refuses a
+# pull request that edits the workflow file it runs from, so this file changes
+# rarely and no other CI change can block the review. The check name
+# "Claude Code Review" is kept exactly: rulesets require it in some repositories.
+# It runs after a green PR Gate on the same commit.
+#
+# The verify step is the same in every repository. The check is green only when
+# the model completed a review. A used-up quota, a provider error, a missing
+# token, a refused run, a draft, a bot pull request or a red PR Gate is reported
+# as such and the check is red: a review that did not happen is never shown as
+# a pass, and the job is never skipped.
+name: Claude Code Review
+
+on:
+  pull_request:
+    # Not a required check here: one review per pull request saves the shared quota.
+    # Re-run the job, or close and reopen the pull request, for a fresh review.
+    types: [opened, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: claude-code-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  claude-review:
+    name: Claude Code Review
+    # GitHub-hosted on purpose: this repository is public or ARC-exempt (RUNNERS.md).
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # The action exchanges a GitHub OIDC token for its app token (id-token) and
+    # posts review comments (pull-requests). It runs no pull request code.
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      id-token: write
+      actions: read
+      checks: read
+    steps:
+      - name: Draft or bot pull request?
+        id: decide
+        env:
+          DRAFT: ${{ github.event.pull_request.draft }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+        run: |
+          if [ "$DRAFT" = "true" ]; then echo "skip=draft" >> "$GITHUB_OUTPUT"
+          elif [ "$AUTHOR_TYPE" = "Bot" ]; then echo "skip=bot" >> "$GITHUB_OUTPUT"
+          else echo "skip=" >> "$GITHUB_OUTPUT"; fi
+
+      # The review used to run as a job after PR Gate (needs: [pr-gate]). In its own
+      # file it cannot need that job, so it waits for the PR Gate check of this
+      # commit and reviews only after a green gate. A red or missing gate makes
+      # this check red with that reason; it is never counted as a review.
+      - name: Wait for PR Gate on this commit
+        id: gate
+        if: steps.decide.outputs.skip == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node <<'NODE'
+          // Waits for the PR Gate check of this pull request's head commit and
+          // records its result. Only check names and results are read.
+          const { appendFileSync } = require('node:fs');
+          const api = process.env.GITHUB_API_URL;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const sha = process.env.HEAD_SHA;
+          const headers = { authorization: `Bearer ${process.env.GH_TOKEN}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' };
+          const isGate = (name) => name === 'PR Gate' || name.endsWith(' / PR Gate');
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          function out(result) {
+            appendFileSync(process.env.GITHUB_OUTPUT, `result=${result}\n`);
+            console.log(`PR Gate on ${sha}: ${result}`);
+            process.exit(0);
+          }
+          (async () => {
+            const deadline = Date.now() + 45 * 60 * 1000;
+            let errors = 0;
+            for (;;) {
+              let runs = [];
+              let ok = true;
+              try {
+                for (let page = 1; page <= 5; page++) {
+                  const r = await fetch(`${api}/repos/${repo}/commits/${sha}/check-runs?filter=latest&per_page=100&page=${page}`, { headers });
+                  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                  const body = await r.json();
+                  const page_runs = body.check_runs || [];
+                  runs = runs.concat(page_runs);
+                  if (page_runs.length < 100) break;
+                }
+                errors = 0;
+              } catch (e) {
+                ok = false;
+                errors += 1;
+                console.log(`check-runs lookup failed (${e.message}), attempt ${errors}`);
+                if (errors >= 10) out('lookup-failed');
+              }
+              const gates = runs.filter((c) => isGate(c.name));
+              if (ok && gates.length > 0 && gates.every((c) => c.status === 'completed')) {
+                out(gates.every((c) => c.conclusion === 'success') ? 'success' : gates.map((c) => c.conclusion).join(','));
+              }
+              if (Date.now() > deadline) out('timed-out');
+              await sleep(20000);
+            }
+          })();
+          NODE
+
+      - name: Checkout repository
+        if: steps.decide.outputs.skip == '' && steps.gate.outputs.result == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run Claude Code Review
+        id: claude-review
+        if: steps.decide.outputs.skip == '' && steps.gate.outputs.result == 'success'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          show_full_output: false
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request for code quality, bugs, security, performance, and test coverage.
+            Use the repository's CLAUDE.md / AGENTS.md for style and conventions when present.
+            Do not modify files. Only post GitHub comments.
+
+            Post exactly ONE top-level summary via `gh pr comment`. Begin it with this exact heading (first line):
+            **AI Review — Claude Opus 4.6** (`claude-opus-4-6`)
+
+            For each specific issue on a changed line, use `mcp__github_inline_comment__create_inline_comment` with `confirmed: true`.
+            Put finding details (tags, explanation) in inline comments; keep the summary brief (counts + highest-severity items).
+            Tag findings with [BUG], [SECURITY], [IMPROVEMENT], [BEST PRACTICE] and [LOW], [MEDIUM], or [HIGH].
+            If there are no meaningful issues, say "No issues found. Good job!" in the summary only.
+          claude_args: |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh issue view:*),Bash(gh search:*),Bash(gh issue list:*),Bash(gh pr list:*)"
+            --model claude-opus-4-6
+
+      - name: Verify completed Claude review
+        if: always()
+        env:
+          SKIP_REASON: ${{ steps.decide.outputs.skip != '' && steps.decide.outputs.skip || (steps.gate.outputs.result != 'success' && 'gate' || '') }}
+          GATE_RESULT: ${{ steps.gate.outputs.result }}
+          HAS_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+          CLAUDE_REVIEW_OUTCOME: ${{ steps.claude-review.outcome }}
+          CLAUDE_REVIEW_CONCLUSION: ${{ steps.claude-review.outputs.conclusion }}
+          CLAUDE_EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
+        run: |
+          node <<'NODE'
+          const { readFileSync, statSync, appendFileSync } = require('node:fs');
+          // The execution record is classified, never printed: it can hold repository content.
+          function finish(ok, title, detail) {
+            const summary = process.env.GITHUB_STEP_SUMMARY;
+            if (summary) appendFileSync(summary, `### ${title}\n\n${detail}\n`);
+            if (ok) {
+              console.log(`${title}. ${detail}`);
+              process.exit(0);
+            }
+            console.log(`::error title=${title}::${detail}`);
+            process.exit(1);
+          }
+          const NOT_A_REVIEW = 'This check is red because no review happened; it is not a review result.';
+          function quota() {
+            finish(false, 'Claude Code Review did not run: quota used up',
+              `The Claude subscription quota or rate limit is used up, so the model never reviewed this pull request. ${NOT_A_REVIEW} Re-run this job after the quota resets.`);
+          }
+          function provider() {
+            finish(false, 'Claude Code Review did not run: provider error',
+              `The model provider was overloaded or returned a server error, so the model never reviewed this pull request. ${NOT_A_REVIEW} Re-run this job later.`);
+          }
+          function noRun(why) {
+            finish(false, 'Claude Code Review did not run', `${why} ${NOT_A_REVIEW}`);
+          }
+          const LIMIT = /usage limit|quota|rate[ _-]?limit|\b429\b|credit balance|limit reached/i;
+          const PROVIDER = /overloaded|\b529\b|\b50[0-4]\b|api_error|internal server error|service unavailable/i;
+          const skip = process.env.SKIP_REASON;
+          if (skip === 'draft') noRun('The pull request is a draft. The review runs when it is marked ready for review.');
+          if (skip === 'bot') noRun('The pull request was opened by a bot, which cannot use the Claude token. A person has to review it.');
+          if (skip === 'gate') noRun(`PR Gate is not green on this commit (${process.env.GATE_RESULT || 'unknown'}). The review runs only after a green PR Gate, to save the shared quota. Re-run this job once PR Gate has passed.`);
+          if (skip) noRun(`Unknown skip reason ${JSON.stringify(skip)}.`);
+          const outcome = process.env.CLAUDE_REVIEW_OUTCOME;
+          const conclusion = process.env.CLAUDE_REVIEW_CONCLUSION;
+          const file = process.env.CLAUDE_EXECUTION_FILE;
+          if (process.env.HAS_TOKEN !== 'true') noRun('The CLAUDE_CODE_OAUTH_TOKEN secret is not available to this run (missing secret, or a bot or fork pull request).');
+          let messages;
+          try {
+            if (!file) throw new Error('no record');
+            const info = statSync(file);
+            if (!info.isFile() || info.size === 0 || info.size > 50 * 1024 * 1024) throw new Error('bad record');
+            messages = JSON.parse(readFileSync(file, 'utf8'));
+          } catch {
+            noRun(`claude-code-action left no execution record (step ${outcome || 'unknown'}). It refuses pull requests that edit .github/workflows/claude-code-review.yml itself, and it stops early on authentication errors.`);
+          }
+          if (!Array.isArray(messages) || messages.length === 0) noRun('The execution record is empty.');
+          const results = messages.filter((m) => m !== null && typeof m === 'object' && m.type === 'result');
+          const terminal = messages[messages.length - 1];
+          const text = results.map((r) => `${r.subtype || ''} ${typeof r.result === 'string' ? r.result : ''} ${JSON.stringify(r.errors || '')}`).join(' ');
+          if (results.length !== 1 || terminal !== results[0]) {
+            if (LIMIT.test(text)) quota();
+            if (PROVIDER.test(text)) provider();
+            noRun('The execution record does not end in exactly one result.');
+          }
+          const count = (v) => (Number.isFinite(v) && v > 0 ? v : 0);
+          const usage = terminal.usage !== null && typeof terminal.usage === 'object' ? terminal.usage : {};
+          const tokens = count(usage.input_tokens) + count(usage.output_tokens);
+          const ok = outcome === 'success' && conclusion === 'success' && terminal.subtype === 'success' &&
+            terminal.is_error === false && Number.isInteger(terminal.num_turns) && terminal.num_turns >= 1 && tokens > 0;
+          if (!ok) {
+            if (LIMIT.test(text)) quota();
+            if (PROVIDER.test(text)) provider();
+            noRun(`The model run ended without a completed review (${terminal.subtype || 'no subtype'}, error ${terminal.is_error === true}).`);
+          }
+          if (terminal.modelUsage !== undefined) {
+            const attributed = terminal.modelUsage !== null && typeof terminal.modelUsage === 'object' &&
+              Object.values(terminal.modelUsage).some((m) => m !== null && typeof m === 'object' && count(m.outputTokens) > 0);
+            if (!attributed) noRun('The execution record shows no model output.');
+          }
+          finish(true, 'Claude Code Review completed', 'The model reviewed this pull request; its comments still need a human read.');
+          NODE
