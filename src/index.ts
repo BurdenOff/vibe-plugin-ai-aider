@@ -14,6 +14,7 @@ import {
   type ToolPlatform,
 } from "@vibecontrols/plugin-sdk/install";
 import {
+  clearVersionCache,
   cliFailureMessage,
   cliVersion,
   hostEnv,
@@ -436,7 +437,7 @@ class ProviderImpl implements AIAgentProvider {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    const r = providerReadiness();
+    const r = await providerReadiness();
     return { ok: r.ready, message: r.message };
   }
 
@@ -546,10 +547,25 @@ const AIDER_KEY_VARS = [
   "AIDER_ANTHROPIC_API_KEY",
 ];
 
+/** `.aider.conf.yml` entries that give aider a model or a key. */
+const CONF_MODEL_ENTRY = /^(?:model|[a-z-]*api-key)[ \t]*:[ \t]*\S/m;
+
+/** A `.env` line that sets one of the model key variables to a value. */
+function envFileSetsKey(text: string): boolean {
+  return text.split(/\r?\n/).some((line) => {
+    const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
+    if (!m || !AIDER_KEY_VARS.includes(m[1] ?? "")) return false;
+    const value = (m[2] ?? "").replace(/\s+#.*$/, "").trim();
+    return value !== "" && value !== '""' && value !== "''";
+  });
+}
+
 /**
  * Where aider will find a model to use, or null. Without one aider starts a
  * browser sign-in to OpenRouter and waits for it, which hung prompts past
- * 90 s (BOFF-33913); the provider fails at once instead.
+ * 90 s (BOFF-33913); the provider fails at once instead. A config file
+ * counts only when it really names a model or a key: an unrelated `.env`
+ * in the project would otherwise send the prompt back to that wait.
  */
 export function aiderCredentialSource(
   config: AISessionConfig,
@@ -560,15 +576,18 @@ export function aiderCredentialSource(
   const key = AIDER_KEY_VARS.find((name) => Boolean(host.env[name]));
   if (key) return key;
   for (const dir of [cwd, host.home]) {
-    for (const file of [".aider.conf.yml", ".env"]) {
-      if (host.exists(join(dir, file))) return join(dir, file);
-    }
+    const conf = join(dir, ".aider.conf.yml");
+    const confText = host.readText?.(conf) ?? null;
+    if (confText && CONF_MODEL_ENTRY.test(confText)) return conf;
+    const env = join(dir, ".env");
+    const envText = host.readText?.(env) ?? null;
+    if (envText && envFileSetsKey(envText)) return env;
   }
   return null;
 }
 
 const NO_MODEL_STEP =
-  "Give the agent a model API key (for example ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY), choose a model in the session, or add .aider.conf.yml or .env to the project. Without one aider opens a browser sign-in to OpenRouter and waits.";
+  "Give the agent a model API key (for example ANTHROPIC_API_KEY, OPENAI_API_KEY or OPENROUTER_API_KEY), choose a model in the session, or set model: or an API key in .aider.conf.yml, or one of those keys in the project's .env. Without one aider opens a browser sign-in to OpenRouter and waits.";
 
 /** Longest a one-shot prompt may run before it is stopped. */
 const PROMPT_TIMEOUT_MS = 300_000;
@@ -598,29 +617,24 @@ const INSTALL_HINT =
 // ── Plugin Export ────────────────────────────────────────────────────────
 
 /**
- * `aider --version` loads the whole Python app and takes 5 s or more, so a
- * found version is kept for five minutes (per binary path) and the check
- * gets a longer timeout.
+ * `aider --version` loads the whole Python app and takes 5 s or more, so the
+ * check gets a longer timeout; `cliVersion` caches the answer per binary.
  */
 const VERSION_TIMEOUT_MS = 45_000;
-const VERSION_TTL_MS = 5 * 60_000;
-const versionCache = new Map<string, { version: string; at: number }>();
 
-export function aiderVersion(host: VendorCliEnv = hostEnv()): string | null {
-  const bin = resolveCli(CLI_COMMAND, host);
-  if (!bin) return null;
-  const hit = versionCache.get(bin);
-  if (hit && Date.now() - hit.at < VERSION_TTL_MS) return hit.version;
-  const version =
-    cliVersion(CLI_COMMAND, host, ["--version"], VERSION_TIMEOUT_MS)
-      ?.replace(/^aider\s+/i, "")
-      .trim() || null;
-  if (version) versionCache.set(bin, { version, at: Date.now() });
-  else versionCache.delete(bin);
-  return version;
+export async function aiderVersion(
+  host: VendorCliEnv = hostEnv(),
+): Promise<string | null> {
+  const version = await cliVersion(
+    CLI_COMMAND,
+    host,
+    ["--version"],
+    VERSION_TIMEOUT_MS,
+  );
+  return version?.replace(/^aider\s+/i, "").trim() || null;
 }
 
-function getCliVersion(): string | null {
+function getCliVersion(): Promise<string | null> {
   return aiderVersion();
 }
 
@@ -629,13 +643,15 @@ function getCliVersion(): string | null {
  * (BOFF-33913). Only checks the CLI; sign-in problems surface as errors with
  * the next step when a prompt is sent.
  */
-export function providerReadiness(host: VendorCliEnv = hostEnv()): {
+export async function providerReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<{
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-} {
+}> {
   const bin = resolveCli(CLI_COMMAND, host);
   if (!bin) {
     return {
@@ -645,7 +661,7 @@ export function providerReadiness(host: VendorCliEnv = hostEnv()): {
       nextStep: `Run \`vibe ai install ${PROVIDER_NAME}\` (or Plugins > ${DISPLAY} > Prerequisites). By hand: ${INSTALL_HINT}`,
     };
   }
-  const version = aiderVersion(host);
+  const version = await aiderVersion(host);
   if (!version) {
     return {
       installed: true,
@@ -725,15 +741,17 @@ export async function installCli(
   const failures: string[] = [];
   const pipx = resolveCli("pipx", host);
   if (pipx) {
-    const res = host.run([pipx, "install", "aider-chat"], {
+    const res = await host.run([pipx, "install", "aider-chat"], {
       timeoutMs: 600_000,
     });
-    if (res.exitCode === 0)
+    if (res.exitCode === 0) {
+      clearVersionCache();
       return {
         ok: true,
         message: "pipx install aider-chat",
         manual: INSTALL_HINT,
       };
+    }
     failures.push(
       `pipx: ${lastLines(res.stderr || res.stdout) || `exit ${res.exitCode}`}`,
     );
@@ -749,18 +767,20 @@ export async function installCli(
     }
   }
   if (uv) {
-    const res = host.run(
+    const res = await host.run(
       [uv, "tool", "install", "--python", "3.12", "aider-chat"],
       {
         timeoutMs: 600_000,
       },
     );
-    if (res.exitCode === 0)
+    if (res.exitCode === 0) {
+      clearVersionCache();
       return {
         ok: true,
         message: "uv tool install aider-chat",
         manual: INSTALL_HINT,
       };
+    }
     failures.push(
       `uv: ${lastLines(res.stderr || res.stdout) || `exit ${res.exitCode}`}`,
     );
@@ -774,11 +794,11 @@ export async function installCli(
 
 export function createPrereqsRoutes(
   install: () => InstallOutcome | Promise<InstallOutcome> = installCli,
-  version: () => string | null = getCliVersion,
+  version: () => string | null | Promise<string | null> = getCliVersion,
 ) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const found = version();
+    .get("/status", async () => {
+      const found = await version();
       return {
         satisfied: Boolean(found),
         missing: found
@@ -794,10 +814,10 @@ export function createPrereqsRoutes(
       };
     })
     .post("/install", async () => {
-      if (version())
+      if (await version())
         return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
       const outcome = await install();
-      if (outcome.ok && !version()) {
+      if (outcome.ok && !(await version())) {
         return prereqInstallResult(CLI_COMMAND, {
           ok: false,
           message: `${outcome.message} finished, but the ${CLI_COMMAND} command is still not found.`,
