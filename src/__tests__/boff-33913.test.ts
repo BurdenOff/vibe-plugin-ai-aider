@@ -93,13 +93,44 @@ describe("aider CLI arguments (BOFF-33913)", () => {
         "/p",
       ),
     ).toBe("OPENROUTER_API_KEY");
+    const files =
+      (map: Record<string, string>) =>
+      (p: string): string | null =>
+        map[p] ?? null;
     expect(
       aiderCredentialSource(
         base,
-        { ...h, exists: (p) => p === "/p/.aider.conf.yml" },
+        { ...h, readText: files({ "/p/.aider.conf.yml": "model: sonnet\n" }) },
         "/p",
       ),
     ).toBe("/p/.aider.conf.yml");
+    expect(
+      aiderCredentialSource(
+        base,
+        {
+          ...h,
+          readText: files({
+            "/home/u/.env": "# keys\nexport OPENAI_API_KEY=sk-123 # mine\n",
+          }),
+        },
+        "/p",
+      ),
+    ).toBe("/home/u/.env");
+    expect(aiderCredentialSource(base, h, "/p")).toBeNull();
+  });
+
+  it("ignores config files that name no model or key", async () => {
+    const { aiderCredentialSource } = await import("../index.js");
+    const base = { name: "t", agentType: "aider" };
+    const h = {
+      ...host("aider 0.86.2"),
+      readText: (p: string): string | null =>
+        p === "/p/.env"
+          ? 'DATABASE_URL=postgres://x\nOPENAI_API_KEY=""\nANTHROPIC_API_KEY=\n'
+          : p === "/p/.aider.conf.yml"
+            ? "dark-mode: true\n# model: sonnet\n"
+            : null,
+    };
     expect(aiderCredentialSource(base, h, "/p")).toBeNull();
   });
 
@@ -137,8 +168,8 @@ describe("aider CLI arguments (BOFF-33913)", () => {
     expect(uvFails.message).toContain("uv: boom");
   });
 
-  it("is not ready without a model key", () => {
-    const r = providerReadiness({
+  it("is not ready without a model key", async () => {
+    const r = await providerReadiness({
       ...host("aider 0.86.2"),
       env: { PATH: "/usr/bin" },
     });
@@ -148,9 +179,9 @@ describe("aider CLI arguments (BOFF-33913)", () => {
 });
 
 describe("aider readiness", () => {
-  it("is ready when the CLI runs", () => {
+  it("is ready when the CLI runs", async () => {
     expect(
-      providerReadiness({
+      await providerReadiness({
         ...host("aider 0.86.2"),
         env: { PATH: "/usr/bin", ANTHROPIC_API_KEY: "k" },
       }),
@@ -160,11 +191,11 @@ describe("aider readiness", () => {
     });
   });
 
-  it("names the install step when the CLI is missing or broken", () => {
-    const missing = providerReadiness(host(null, false));
+  it("names the install step when the CLI is missing or broken", async () => {
+    const missing = await providerReadiness(host(null, false));
     expect(missing.installed).toBe(false);
     expect(missing.nextStep).toContain("vibe ai install aider");
-    const broken = providerReadiness(host(null));
+    const broken = await providerReadiness(host(null));
     expect(broken).toMatchObject({ installed: true, ready: false });
     expect(broken.nextStep).toBeTruthy();
   });
