@@ -436,21 +436,8 @@ class ProviderImpl implements AIAgentProvider {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([cliBin(), "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0)
-        return {
-          ok: true,
-          message: `${DISPLAY} ${proc.stdout.toString().trim()}`,
-        };
-      return { ok: false, message: `${DISPLAY} not available` };
-    } catch {
-      return { ok: false, message: `${DISPLAY} not installed` };
-    }
+    const r = providerReadiness();
+    return { ok: r.ready, message: r.message };
   }
 
   getCapabilities(): AIProviderCapabilities {
@@ -527,9 +514,9 @@ const HEADLESS_FLAGS = [
  * "litellm.AuthenticationError"), so its output is checked as well.
  */
 export function aiderOutputFailed(output: string): boolean {
-  return /litellm\.\w*(Error|Exception)|AuthenticationError|RateLimitError|NotFoundError: .*model/i.test(
-    output,
-  );
+  // Only litellm's own error lines (aider prints "litellm.<Name>Error: ..."),
+  // so an answer that merely mentions an error class is not a failure.
+  return /^\s*litellm\.\w*(Error|Exception)\b/m.test(output);
 }
 
 export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
