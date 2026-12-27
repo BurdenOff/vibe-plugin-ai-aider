@@ -30,6 +30,8 @@ export interface RunResult {
   exitCode: number | null;
   stdout: string;
   stderr: string;
+  /** True when the command was stopped because it ran past its time limit. */
+  timedOut?: boolean;
 }
 
 /** How long a timed-out CLI gets to exit after SIGTERM before SIGKILL. */
@@ -143,11 +145,11 @@ async function spawnAndCollect(
 /** Run a command without blocking the event loop (5 s unless told). */
 export const defaultRunner: Runner = async (cmd, opts = {}) => {
   try {
-    const { exitCode, stdout, stderr } = await spawnAndCollect(cmd, {
+    const { exitCode, stdout, stderr, timedOut } = await spawnAndCollect(cmd, {
       timeoutMs: opts.timeoutMs ?? 5000,
       ...(opts.env ? { env: opts.env } : {}),
     });
-    return { exitCode, stdout, stderr };
+    return { exitCode, stdout, stderr, ...(timedOut ? { timedOut } : {}) };
   } catch (err) {
     return {
       exitCode: null,
@@ -253,13 +255,25 @@ export function clearVersionCache(): void {
   versionCache.clear();
 }
 
+/**
+ * Time limit for the second try of a version check that timed out. The first
+ * start of a CLI can be slow: Windows Defender scans a new binary, and the
+ * agent checks every provider at once when it starts (BOFF-33913).
+ */
+export const VERSION_RETRY_TIMEOUT_MS = 30_000;
+
 async function runVersion(
   bin: string,
   args: string[],
   host: VendorCliEnv,
   timeoutMs: number,
 ): Promise<string | null> {
-  const res = await host.run([bin, ...args], { timeoutMs });
+  let res = await host.run([bin, ...args], { timeoutMs });
+  if (res.timedOut && timeoutMs < VERSION_RETRY_TIMEOUT_MS) {
+    res = await host.run([bin, ...args], {
+      timeoutMs: VERSION_RETRY_TIMEOUT_MS,
+    });
+  }
   if (res.exitCode !== 0) return null;
   const line = (res.stdout.trim() || res.stderr.trim()).split("\n")[0] ?? "";
   return line.trim() || "installed";
