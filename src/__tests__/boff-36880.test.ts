@@ -24,6 +24,7 @@ const binDir = mkdtempSync(join(tmpdir(), "aider-argv-"));
 afterAll(() => rmSync(binDir, { recursive: true, force: true }));
 
 const FAKE_CLI = `#!/bin/sh
+mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 dir="$(dirname "$0")"
 printf '%s\\n' "$@" > "$dir/last-args"
 for a in "$@"; do
@@ -33,8 +34,8 @@ f=""; prev=""
 for a in "$@"; do [ "$prev" = "--message-file" ] && f="$a"; prev="$a"; done
 [ -n "$f" ] || { echo "no prompt file" >&2; exit 8; }
 printf '%s\\n' "$f" > "$dir/last-file"
-stat -c '%a' "$f" > "$dir/last-file-mode"
-stat -c '%a' "$(dirname "$f")" > "$dir/last-dir-mode"
+mode "$f" > "$dir/last-file-mode"
+mode "$(dirname "$f")" > "$dir/last-dir-mode"
 cat "$f" > "$dir/last-input"
 printf 'bytes=%s' "$(wc -c < "$dir/last-input" | tr -d ' ')"
 `;
