@@ -126,4 +126,23 @@ describe.skipIf(process.platform === "win32")("aider prompt transport", () => {
     expect(seen).not.toBe("");
     expect(existsSync(dirname(seen))).toBe(false);
   });
+
+  it("returns the run's result when the prompt folder cannot be removed", async () => {
+    let folder = "";
+    const result = await withPrivatePromptFile(
+      `secret ${MARK}`,
+      async (path) => {
+        folder = dirname(path);
+        // A read-only folder makes the removal of prompt.txt fail (EACCES)
+        // for a non-root user, like a file still locked on Windows.
+        chmodSync(folder, 0o500);
+        return "finished";
+      },
+    );
+    expect(result).toBe("finished");
+    if (existsSync(folder)) {
+      chmodSync(folder, 0o700);
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
 });

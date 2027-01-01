@@ -553,6 +553,18 @@ export async function withPrivatePromptFile<T>(
     writeFileSync(path, prompt, { encoding: "utf8", mode: 0o600, flag: "wx" });
     return await fn(path);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    // Never throws: a removal that fails (a file still locked on Windows
+    // right after the CLI was stopped) must not turn a finished run into an
+    // error. The folder stays private to the agent's user in that case.
+    try {
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 100,
+      });
+    } catch {
+      /* best effort */
+    }
   }
 }
