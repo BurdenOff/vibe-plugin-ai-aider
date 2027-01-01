@@ -21,6 +21,7 @@ import {
   prereqInstallResult,
   resolveCli,
   runCliPrompt,
+  withPrivatePromptFile,
   type CliErrorHint,
   type InstallOutcome,
   type VendorCliEnv,
@@ -316,15 +317,16 @@ class ProviderImpl implements AIAgentProvider {
         throw new Error(
           `${DISPLAY} has no model to use. Next step: ${NO_MODEL_STEP}`,
         );
-      const args = CLI_ARGS_FN(session.config, fullPrompt);
-      const result = await runCliPrompt([cliBin(), ...args], {
-        cwd: session.config.workingDirectory || process.cwd(),
-        timeoutMs: PROMPT_TIMEOUT_MS,
-        // aider offers to open sign-in and help pages in a browser and
-        // answers its own question with "yes" when nobody is there; a no-op
-        // BROWSER keeps an agent run from opening windows on the desktop.
-        env: { ...process.env, BROWSER: "true" },
-      });
+      const result = await withPrivatePromptFile(fullPrompt, (promptFile) =>
+        runCliPrompt([cliBin(), ...CLI_ARGS_FN(session.config, promptFile)], {
+          cwd: session.config.workingDirectory || process.cwd(),
+          timeoutMs: PROMPT_TIMEOUT_MS,
+          // aider offers to open sign-in and help pages in a browser and
+          // answers its own question with "yes" when nobody is there; a
+          // no-op BROWSER keeps an agent run from opening desktop windows.
+          env: { ...process.env, BROWSER: "true" },
+        }),
+      );
       const { stdout, stderr, exitCode } = result;
       const durationMs = Date.now() - startTime;
 
@@ -520,10 +522,19 @@ export function aiderOutputFailed(output: string): boolean {
   return /^\s*litellm\.\w*(Error|Exception)\b/m.test(output);
 }
 
-export function CLI_ARGS_FN(config: AISessionConfig, prompt: string): string[] {
+/**
+ * One headless aider run. The prompt is read from `promptFile` (see
+ * withPrivatePromptFile), never given on the command line, where every
+ * local user could read it in the process list (BOFF-36880); aider reads a
+ * message from a file but not from stdin.
+ */
+export function CLI_ARGS_FN(
+  config: AISessionConfig,
+  promptFile: string,
+): string[] {
   return [
-    "--message",
-    prompt,
+    "--message-file",
+    promptFile,
     ...HEADLESS_FLAGS,
     ...(config.model ? ["--model", config.model] : []),
     ...permissionFlags(config.permissionMode),
