@@ -22,8 +22,15 @@
  * touching the machine.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 
 export interface RunResult {
@@ -93,9 +100,10 @@ interface SpawnedRun extends RunResult {
 }
 
 /**
- * Spawn a command with stdin closed and collect its output without blocking
- * the event loop. A command that outlives `timeoutMs` gets SIGTERM, then
- * SIGKILL after `KILL_GRACE_MS`. Throws only when it cannot be started.
+ * Spawn a command and collect its output without blocking the event loop.
+ * Stdin is closed, or carries exactly the given bytes and then ends. A
+ * command that outlives `timeoutMs` gets SIGTERM, then SIGKILL after
+ * `KILL_GRACE_MS`. Throws only when it cannot be started.
  */
 async function spawnAndCollect(
   cmd: string[],
@@ -103,10 +111,11 @@ async function spawnAndCollect(
     cwd?: string;
     timeoutMs: number;
     env?: Record<string, string | undefined>;
+    stdin?: Uint8Array;
   },
 ): Promise<SpawnedRun> {
   const proc = Bun.spawn(cmd, {
-    stdin: "ignore",
+    stdin: opts.stdin ?? "ignore",
     stdout: "pipe",
     stderr: "pipe",
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
@@ -443,9 +452,15 @@ export interface CliPromptResult {
 }
 
 /**
- * Run a one-shot CLI prompt. Stdin is closed, so a CLI that stops to ask a
- * question (sign-in, "open the browser?") gets end-of-input instead of
- * waiting until the timeout; a run that still hangs is stopped and reported.
+ * Run a one-shot CLI prompt. Stdin is closed, or carries `opts.stdin` and
+ * then ends, so a CLI that stops to ask a question (sign-in, "open the
+ * browser?") gets end-of-input instead of waiting until the timeout; a run
+ * that still hangs is stopped and reported.
+ *
+ * Pass the prompt as `opts.stdin`, never as an element of `cmd`: an argument
+ * is readable by every local user in the process list (`ps`,
+ * `/proc/<pid>/cmdline`) while the run lasts, and from the second message of
+ * a session on the prompt carries the whole conversation (BOFF-36880).
  */
 export async function runCliPrompt(
   cmd: string[],
@@ -453,6 +468,8 @@ export async function runCliPrompt(
     cwd?: string;
     timeoutMs?: number;
     env?: Record<string, string | undefined>;
+    /** Sent as the CLI's complete standard input, as UTF-8. */
+    stdin?: string;
   } = {},
 ): Promise<CliPromptResult> {
   try {
@@ -460,6 +477,9 @@ export async function runCliPrompt(
       timeoutMs: opts.timeoutMs ?? 300_000,
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.stdin !== undefined
+        ? { stdin: new TextEncoder().encode(opts.stdin) }
+        : {}),
     });
   } catch (err) {
     return {
@@ -512,4 +532,39 @@ export function cliFailureMessage(
   return [head, tail, hint ? `Next step: ${hint.nextStep}` : ""]
     .filter(Boolean)
     .join("\n");
+}
+
+/**
+ * Run `fn` with the prompt in a file that only the agent's user can read,
+ * for a CLI that takes its prompt from a file but not from stdin
+ * (BOFF-36880). The file is created with mode 0600 in a new folder that
+ * `mkdtemp` creates with mode 0700 under the system temp folder, and the
+ * folder is removed when `fn` settles, also when it throws or the run is
+ * stopped. Windows does not use these modes: there the file is in the temp
+ * folder of the agent's own account, which other standard users cannot open.
+ */
+export async function withPrivatePromptFile<T>(
+  prompt: string,
+  fn: (path: string) => Promise<T>,
+): Promise<T> {
+  const dir = mkdtempSync(join(tmpdir(), "vibe-prompt-"));
+  try {
+    const path = join(dir, "prompt.txt");
+    writeFileSync(path, prompt, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    return await fn(path);
+  } finally {
+    // Never throws: a removal that fails (a file still locked on Windows
+    // right after the CLI was stopped) must not turn a finished run into an
+    // error. The folder stays private to the agent's user in that case.
+    try {
+      rmSync(dir, {
+        recursive: true,
+        force: true,
+        maxRetries: 3,
+        retryDelay: 100,
+      });
+    } catch {
+      /* best effort */
+    }
+  }
 }

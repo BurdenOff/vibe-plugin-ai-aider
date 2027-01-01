@@ -68,9 +68,10 @@ describe("aider CLI arguments (BOFF-33913)", () => {
     const base = { name: "t", agentType: "aider" };
     const args = CLI_ARGS_FN(
       { ...base, model: "sonnet", permissionMode: "plan" },
-      "hi",
+      "/tmp/p/prompt.txt",
     );
-    expect(args.slice(0, 2)).toEqual(["--message", "hi"]);
+    expect(args.slice(0, 2)).toEqual(["--message-file", "/tmp/p/prompt.txt"]);
+    expect(args).not.toContain("--message");
     expect(args).toContain("--no-check-update");
     expect(args).toContain("--no-fancy-input");
     expect(args).toContain("--no-analytics");
